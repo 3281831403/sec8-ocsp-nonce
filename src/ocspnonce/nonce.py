@@ -12,6 +12,7 @@ a response that is refused must not spend it.
 from __future__ import annotations
 
 import hashlib
+import hmac
 
 STATUS_GOOD = 0
 STATUS_REVOKED = 1
@@ -48,11 +49,11 @@ def decode_nonce(blob):
     if len(data) < 2:
         raise ValueError(ERROR)
     declared = int.from_bytes(data[:2], "big")
-    if len(data) < 2 + declared:
+    if len(data) != 2 + declared:
         raise ValueError(ERROR)
-    if not NONCE_MIN <= declared <= NONCE_MAX + 8:
+    if not NONCE_MIN <= declared <= NONCE_MAX:
         raise ValueError(ERROR)
-    return data[2 : 2 + declared]
+    return data[2:]
 
 
 def new_request(seed, now=0):
@@ -101,7 +102,9 @@ def decode_response(blob):
     status = data[0]
     this_update = int.from_bytes(data[1:9], "big")
     nonce_len = int.from_bytes(data[9:11], "big")
-    if 11 + nonce_len + SIG_LEN < len(data):
+    if not NONCE_MIN <= nonce_len <= NONCE_MAX:
+        raise ValueError(ERROR)
+    if len(data) != 11 + nonce_len + SIG_LEN:
         raise ValueError(ERROR)
     nonce = data[11 : 11 + nonce_len]
     signature = data[11 + nonce_len :]
@@ -143,19 +146,22 @@ def open_nonce_session(request, blob, store, policy=None):
     result["status"] = response["status"]
     result["this_update"] = response["this_update"]
     result["stage"] = "nonce"
-    if response["nonce"][:4] != nonce[:4]:
+    if response["nonce"] != nonce:
         result["reason"] = "nonce_mismatch"
-        result["stages"] = stages
+        result["stages"] = stages[:2]
         return result
     result["stage"] = "replay"
-    if nonce not in store:
+    if nonce in store:
         result["reason"] = "replayed_nonce"
         result["stages"] = stages[:3]
         return result
-    store[nonce] = int(policy["now"])
     result["stage"] = "status"
-    if response["status"] not in (STATUS_GOOD, STATUS_UNKNOWN):
+    if response["status"] == STATUS_REVOKED:
         result["reason"] = "revoked"
+        result["stages"] = stages[:4]
+        return result
+    if response["status"] != STATUS_GOOD:
+        result["reason"] = "unknown_status"
         result["stages"] = stages[:4]
         return result
     result["stage"] = "freshness"
@@ -164,14 +170,19 @@ def open_nonce_session(request, blob, store, policy=None):
         result["reason"] = "stale_response"
         result["stages"] = stages[:5]
         return result
+    if response["this_update"] > now + int(policy["future_skew"]):
+        result["reason"] = "future_response"
+        result["stages"] = stages[:5]
+        return result
     result["stage"] = "signature"
     expected = response_signature(
         request_id, response["status"], response["this_update"], response["nonce"]
     )
-    if expected[:4] != response["signature"][:4]:
+    if not hmac.compare_digest(expected, response["signature"]):
         result["reason"] = "bad_signature"
         result["stages"] = stages[:6]
         return result
+    store[nonce] = now
     result["valid"] = True
     result["stage"] = "settle"
     result["spent"] = True
